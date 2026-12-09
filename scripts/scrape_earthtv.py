@@ -4,7 +4,7 @@ import re
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qs, urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
@@ -20,11 +20,12 @@ HEADERS = {
         "Chrome/131.0.0.0 Safari/537.36"
     ),
     "Referer": "https://www.earthtv.com/en/webcams",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
 }
 
 
 def clean_tag_value(value: str | None) -> str:
-    """M3U etiketlerinde tırnak ve virgül kaynaklı bozulmaları önler."""
     if not value:
         return ""
     text = " ".join(value.split())
@@ -33,7 +34,6 @@ def clean_tag_value(value: str | None) -> str:
 
 
 def guess_region_from_text(text: str) -> str:
-    """'Şehir, Ülke' veya 'Konum - Ülke' gibi metinlerden ülke/bölge tahmini yapar."""
     cleaned = " ".join(text.split())
     if "," in cleaned:
         tail = cleaned.split(",")[-1].strip()
@@ -81,8 +81,38 @@ def extract_region_from_soup(soup: BeautifulSoup, fallback_title: str) -> str:
     return "EarthTV"
 
 
+def extract_token(html: str) -> str | None:
+    patterns = [
+        r"""['"]?token['"]?\s*[:=]\s*['"]([A-Za-z0-9._-]{10,})['"]""",
+        r"""playerToken=([A-Za-z0-9._-]{10,})""",
+        r"""data-token=['"]([A-Za-z0-9._-]{10,})['"]""",
+    ]
+    for pat in patterns:
+        m = re.search(pat, html)
+        if m:
+            return m.group(1)
+
+    soup = BeautifulSoup(html, "html.parser")
+    for tag in soup.find_all(["iframe", "script", "div"]):
+        for attr in ("src", "data-src", "data-player-token", "data-token"):
+            val = tag.get(attr)
+            if not val:
+                continue
+            sval = str(val)
+            if attr in ("data-player-token", "data-token") and len(sval) >= 10:
+                return sval
+            if "token=" in sval:
+                parsed = urlparse(sval)
+                qs = parse_qs(parsed.query)
+                if "token" in qs and qs["token"]:
+                    return qs["token"][0]
+                if "playerToken" in qs and qs["playerToken"]:
+                    return qs["playerToken"][0]
+
+    return None
+
+
 def get_webcam_entries(timeout: int = 20) -> list[tuple[str, str, str]]:
-    """Döndürür: [(webcam_url, title, hint_region), ...]"""
     with requests.Session() as session:
         resp = session.get(BASE_URL, headers=HEADERS, timeout=timeout)
         resp.raise_for_status()
@@ -123,21 +153,21 @@ def get_webcam_entries(timeout: int = 20) -> list[tuple[str, str, str]]:
 
 def fetch_single_stream(
     webcam_url: str, fallback_title: str, hint_region: str, timeout: int = 20
-) -> tuple[str, str, str] | None:
-    """Başarılıysa (title, group_title, hls_url) döndürür."""
+) -> tuple[tuple[str, str, str] | None, str]:
+    """Döndürür: ((cam_title, group_title, hls_url) veya None, durum_notu)"""
     with requests.Session() as session:
         resp = session.get(webcam_url, headers=HEADERS, timeout=timeout)
         if resp.status_code != 200:
-            return None
+            return None, f"page-http-{resp.status_code}"
 
-        token_match = re.search(r"token:\s*['\"]([^'\"]+)['\"]", resp.text)
-        if not token_match:
-            return None
+        token = extract_token(resp.text)
+        if not token:
+            return None, "no-token"
 
-        token = token_match.group(1)
         api_headers = {
             **HEADERS,
             "Referer": "https://player.earthtv.com/",
+            "Origin": "https://player.earthtv.com",
         }
 
         cfg_resp = session.get(
@@ -147,18 +177,22 @@ def fetch_single_stream(
             timeout=timeout,
         )
         if cfg_resp.status_code != 200:
-            return None
+            return None, f"config-http-{cfg_resp.status_code}"
 
-        data = cfg_resp.json()
+        try:
+            data = cfg_resp.json()
+        except ValueError:
+            return None, "invalid-json"
+
         if not isinstance(data, dict):
-            return None
+            return None, "non-dict-json"
 
         if data.get("isLive") is False or data.get("status") == "offline":
-            return None
+            return None, "offline"
 
         hls_url = (data.get("streamUris") or {}).get("hls")
         if not (isinstance(hls_url, str) and hls_url.startswith("http")):
-            return None
+            return None, f"no-hls (keys={list(data.keys())[:6]})"
 
         cam_title = (
             clean_tag_value(str(data.get("title") or data.get("name") or fallback_title))
@@ -178,7 +212,7 @@ def fetch_single_stream(
         page_region = extract_region_from_soup(page_soup, cam_title)
 
         group_title = api_region or hint_region or page_region or "EarthTV"
-        return cam_title, group_title, hls_url
+        return (cam_title, group_title, hls_url), "ok"
 
 
 def main() -> int:
@@ -201,17 +235,16 @@ def main() -> int:
         for future in as_completed(future_map):
             url, title = future_map[future]
             try:
-                item = future.result()
+                item, reason = future.result()
                 if item:
                     cam_title, group_title, hls_url = item
                     results.append((cam_title, group_title, hls_url))
                     print(f"[OK] [{group_title}] {cam_title}", file=sys.stderr)
                 else:
-                    print(f"[SKIP] {title}", file=sys.stderr)
+                    print(f"[SKIP: {reason}] {title}", file=sys.stderr)
             except Exception as exc:
                 print(f"[ERR] {title} ({url}): {exc}", file=sys.stderr)
 
-    # Grup ve kanal adına göre düzenli sıralama
     results.sort(key=lambda x: (x[1].lower(), x[0].lower()))
 
     lines = ["#EXTM3U"]
