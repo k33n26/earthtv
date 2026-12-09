@@ -2,7 +2,7 @@ name: Update EarthTV Live M3U
 
 on:
   schedule:
-    - cron: "*/30 * * * *"
+    - cron: "0 * * * *"
   workflow_dispatch:
 
 permissions:
@@ -11,6 +11,7 @@ permissions:
 jobs:
   update-earthtv:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -25,8 +26,25 @@ jobs:
       - name: Install dependencies
         run: python -m pip install --upgrade pip && pip install -r requirements.txt
 
-      - name: Run EarthTV scraper
-        run: python scripts/scrape_earthtv.py
+      - name: Run EarthTV scraper safely
+        run: |
+          mkdir -p earth
+          BACKUP_M3U="$(mktemp)"
+          if [ -f "earth/live.m3u" ]; then
+            cp "earth/live.m3u" "$BACKUP_M3U"
+          else
+            echo "#EXTM3U" > "$BACKUP_M3U"
+          fi
+
+          if python scripts/scrape_earthtv.py && [ -f "earth/live.m3u" ] && grep -q "^#EXTINF:" "earth/live.m3u"; then
+            COUNT=$(grep -c "^#EXTINF:" "earth/live.m3u" || true)
+            echo "$COUNT canlı kanal bulundu, earth/live.m3u güncellendi."
+          else
+            echo "::warning::Canlı kanal bulunamadı veya tarama hatası oluştu; mevcut earth/live.m3u korunuyor."
+            cp "$BACKUP_M3U" "earth/live.m3u"
+          fi
+
+          rm -f "$BACKUP_M3U"
 
       - name: Commit and push if earth/live.m3u changed
         run: |
