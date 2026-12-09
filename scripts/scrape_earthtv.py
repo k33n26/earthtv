@@ -24,8 +24,58 @@ HEADERS = {
     "Accept-Language": "en-US,en;q=0.9",
 }
 
+CITY_TO_COUNTRY: dict[str, str] = {
+    "washington d.c.": "United States",
+    "washington dc": "United States",
+    "new york": "United States",
+    "las vegas": "United States",
+    "philadelphia": "United States",
+    "hanover": "Germany",
+    "berlin": "Germany",
+    "dresden": "Germany",
+    "amsterdam": "Netherlands",
+    "rotterdam": "Netherlands",
+    "amman": "Jordan",
+    "oyama": "Japan",
+    "fuji": "Japan",
+    "narva": "Estonia",
+    "bucharest": "Romania",
+    "zanzibar": "Tanzania",
+    "cancun": "Mexico",
+    "mexico city": "Mexico",
+    "guadalajara": "Mexico",
+    "marseille": "France",
+    "kaunas": "Lithuania",
+    "flumserberg": "Switzerland",
+    "istanbul": "Turkey",
+}
+
+KNOWN_COUNTRIES: list[str] = sorted(
+    set(CITY_TO_COUNTRY.values())
+    | {
+        "United States",
+        "Germany",
+        "Netherlands",
+        "Jordan",
+        "Japan",
+        "Estonia",
+        "Romania",
+        "Tanzania",
+        "Mexico",
+        "France",
+        "Lithuania",
+        "Switzerland",
+        "United Kingdom",
+        "Canada",
+        "Italy",
+        "Spain",
+        "Turkey",
+    }
+)
+
 
 def clean_tag_value(value: str | None) -> str:
+    """M3U etiketlerinde tırnak ve virgül kaynaklı bozulmaları önler."""
     if not value:
         return ""
     text = " ".join(value.split())
@@ -34,6 +84,7 @@ def clean_tag_value(value: str | None) -> str:
 
 
 def guess_region_from_text(text: str) -> str:
+    """'Şehir, Ülke' gibi metinlerden virgül sonrasını ülke/bölge olarak ayıklar."""
     cleaned = " ".join(text.split())
     if "," in cleaned:
         tail = cleaned.split(",")[-1].strip()
@@ -42,46 +93,36 @@ def guess_region_from_text(text: str) -> str:
     return ""
 
 
-def extract_region_from_soup(soup: BeautifulSoup, fallback_title: str) -> str:
-    selectors = [
-        "[data-country]",
-        "[data-region]",
-        "[data-location]",
-        ".country",
-        ".region",
-        ".location",
-        "nav[aria-label*='breadcrumb'] a",
-        ".breadcrumb a",
-    ]
-    for selector in selectors:
-        el = soup.select_one(selector)
-        if el:
-            raw = (
-                el.get("data-country")
-                or el.get("data-region")
-                or el.get("data-location")
-                or el.get_text(" ", strip=True)
-            )
-            cleaned = clean_tag_value(str(raw))
-            if cleaned and cleaned.lower() not in {"home", "webcams", "webcam", "live"}:
-                return cleaned
+def extract_country_name(
+    title: str,
+    page_text: str = "",
+    api_region: str = "",
+    hint_region: str = "",
+) -> str:
+    """Başlık, sayfa metni veya API/ipucu verisinden ülke adını çıkarır."""
+    haystack = f"{title} {hint_region} {api_region} {page_text}".lower()
 
-    for attr_name in ("property", "name"):
-        for meta_key in ("og:title", "og:description", "description"):
-            meta = soup.find("meta", attrs={attr_name: meta_key})
-            if meta and meta.get("content"):
-                region = guess_region_from_text(str(meta["content"]))
-                if region:
-                    return region
+    # 1. Bilinen ülke adlarını doğrudan ara
+    for country in KNOWN_COUNTRIES:
+        if re.search(rf"\b{re.escape(country.lower())}\b", haystack):
+            return clean_tag_value(country)
 
-    region = guess_region_from_text(fallback_title)
-    if region:
-        return region
+    # 2. Başlık, ipucu veya sayfa metninde şehir/konum eşleştirmesi yap
+    for city_key, country_name in CITY_TO_COUNTRY.items():
+        if re.search(rf"\b{re.escape(city_key)}\b", haystack):
+            return clean_tag_value(country_name)
+
+    # 3. 'Şehir, Ülke' biçimindeki virgül sonrasını kontrol et
+    for raw in (api_region, hint_region, title):
+        guessed = guess_region_from_text(raw)
+        if guessed and guessed.lower() not in {"earthtv", "live"}:
+            return guessed
 
     return "EarthTV"
 
 
 def extract_token(html: str) -> str | None:
+    """Sayfa kaynağından oynatıcı token değerini ayıklar."""
     patterns = [
         r"""['"]?token['"]?\s*[:=]\s*['"]([A-Za-z0-9._-]{10,})['"]""",
         r"""playerToken=([A-Za-z0-9._-]{10,})""",
@@ -113,6 +154,7 @@ def extract_token(html: str) -> str | None:
 
 
 def get_webcam_entries(timeout: int = 20) -> list[tuple[str, str, str]]:
+    """Döndürür: [(webcam_url, title, hint_region), ...]"""
     with requests.Session() as session:
         resp = session.get(BASE_URL, headers=HEADERS, timeout=timeout)
         resp.raise_for_status()
@@ -209,9 +251,14 @@ def fetch_single_stream(
         )
 
         page_soup = BeautifulSoup(resp.text, "html.parser")
-        page_region = extract_region_from_soup(page_soup, cam_title)
+        page_text = page_soup.get_text(" ", strip=True)
 
-        group_title = api_region or hint_region or page_region or "EarthTV"
+        group_title = extract_country_name(
+            title=cam_title,
+            page_text=page_text,
+            api_region=api_region,
+            hint_region=hint_region,
+        )
         return (cam_title, group_title, hls_url), "ok"
 
 
