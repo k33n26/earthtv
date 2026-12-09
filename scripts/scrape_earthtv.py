@@ -9,7 +9,8 @@ from urllib.parse import parse_qs, urljoin, urlparse
 import requests
 from bs4 import BeautifulSoup
 
-BASE_URL = "https://www.earthtv.com/en/webcams"
+MAX_PAGES = 14
+PAGE_URL_TEMPLATE = "https://www.earthtv.com/en/webcams/{page}"
 CONFIG_API = "https://livecloud.earthtv.com/api/v1/media.getPlayerConfig"
 OUTPUT_FILE = Path("earth/live.m3u")
 
@@ -30,24 +31,52 @@ CITY_TO_COUNTRY: dict[str, str] = {
     "new york": "United States",
     "las vegas": "United States",
     "philadelphia": "United States",
+    "los angeles": "United States",
+    "san francisco": "United States",
+    "miami": "United States",
+    "chicago": "United States",
+    "seattle": "United States",
+    "boston": "United States",
     "hanover": "Germany",
     "berlin": "Germany",
     "dresden": "Germany",
+    "munich": "Germany",
+    "hamburg": "Germany",
+    "frankfurt": "Germany",
+    "cologne": "Germany",
     "amsterdam": "Netherlands",
     "rotterdam": "Netherlands",
     "amman": "Jordan",
     "oyama": "Japan",
     "fuji": "Japan",
+    "tokyo": "Japan",
     "narva": "Estonia",
+    "tallinn": "Estonia",
     "bucharest": "Romania",
     "zanzibar": "Tanzania",
     "cancun": "Mexico",
     "mexico city": "Mexico",
     "guadalajara": "Mexico",
     "marseille": "France",
+    "paris": "France",
+    "nice": "France",
     "kaunas": "Lithuania",
+    "vilnius": "Lithuania",
     "flumserberg": "Switzerland",
+    "zurich": "Switzerland",
+    "geneva": "Switzerland",
+    "london": "United Kingdom",
+    "edinburgh": "United Kingdom",
+    "toronto": "Canada",
+    "vancouver": "Canada",
+    "rome": "Italy",
+    "venice": "Italy",
+    "milan": "Italy",
+    "madrid": "Spain",
+    "barcelona": "Spain",
     "istanbul": "Turkey",
+    "ankara": "Turkey",
+    "izmir": "Turkey",
 }
 
 KNOWN_COUNTRIES: list[str] = sorted(
@@ -70,6 +99,22 @@ KNOWN_COUNTRIES: list[str] = sorted(
         "Italy",
         "Spain",
         "Turkey",
+        "Austria",
+        "Belgium",
+        "Poland",
+        "Portugal",
+        "Greece",
+        "Sweden",
+        "Norway",
+        "Denmark",
+        "Finland",
+        "Australia",
+        "Brazil",
+        "Argentina",
+        "South Africa",
+        "India",
+        "China",
+        "South Korea",
     }
 )
 
@@ -153,25 +198,30 @@ def extract_token(html: str) -> str | None:
     return None
 
 
-def get_webcam_entries(timeout: int = 20) -> list[tuple[str, str, str]]:
-    """Döndürür: [(webcam_url, title, hint_region), ...]"""
-    with requests.Session() as session:
-        resp = session.get(BASE_URL, headers=HEADERS, timeout=timeout)
-        resp.raise_for_status()
+def scrape_single_list_page(
+    session: requests.Session, page_num: int, timeout: int = 20
+) -> dict[str, tuple[str, str]]:
+    """Tek bir liste sayfasındaki (/en/webcams/{page}) webcam linklerini döndürür."""
+    page_url = PAGE_URL_TEMPLATE.format(page=page_num)
+    resp = session.get(page_url, headers=HEADERS, timeout=timeout)
+    if resp.status_code != 200:
+        print(f"[WARN] Sayfa {page_num} alınamadı (HTTP {resp.status_code})", file=sys.stderr)
+        return {}
 
     soup = BeautifulSoup(resp.text, "html.parser")
-    entries: dict[str, tuple[str, str]] = {}
+    found_on_page: dict[str, tuple[str, str]] = {}
 
     for a in soup.find_all("a", href=True):
         href = str(a["href"]).strip()
         if "/en/webcam/" not in href:
             continue
 
-        full_url = urljoin(BASE_URL, href)
+        full_url = urljoin(page_url, href)
         parsed = urlparse(full_url)
         slug = parsed.path.rstrip("/").split("/en/webcam/")[-1]
 
-        if not slug or "/" in slug:
+        # Sayfa numarası veya alt yol değilse tekil webcam kabul et
+        if not slug or "/" in slug or slug.isdigit():
             continue
 
         title = clean_tag_value(a.get_text(" ", strip=True))
@@ -188,15 +238,43 @@ def get_webcam_entries(timeout: int = 20) -> list[tuple[str, str, str]]:
             if not hint_region:
                 hint_region = guess_region_from_text(card.get_text(" | ", strip=True))
 
-        entries[full_url] = (title, hint_region)
+        found_on_page[full_url] = (title, hint_region)
 
-    return [(url, data[0], data[1]) for url, data in entries.items()]
+    print(
+        f"[PAGE {page_num}/{MAX_PAGES}] {len(found_on_page)} webcam bulundu.",
+        file=sys.stderr,
+    )
+    return found_on_page
+
+
+def get_all_webcams(max_pages: int = MAX_PAGES) -> list[tuple[str, str, str]]:
+    """1'den max_pages'e kadar tüm sayfaları tarayıp tekilleştirilmiş webcam listesi döndürür."""
+    all_entries: dict[str, tuple[str, str]] = {}
+
+    with requests.Session() as session:
+        for page_num in range(1, max_pages + 1):
+            try:
+                page_items = scrape_single_list_page(session, page_num)
+                for url, info in page_items.items():
+                    if url not in all_entries:
+                        all_entries[url] = info
+                    else:
+                        # Mevcut başlık veya ipucu eksikse doldur
+                        old_title, old_region = all_entries[url]
+                        new_title, new_region = info
+                        merged_title = old_title if old_title else new_title
+                        merged_region = old_region if old_region else new_region
+                        all_entries[url] = (merged_title, merged_region)
+            except Exception as exc:
+                print(f"[ERR] Sayfa {page_num} taranırken hata: {exc}", file=sys.stderr)
+
+    return [(url, data[0], data[1]) for url, data in all_entries.items()]
 
 
 def fetch_single_stream(
     webcam_url: str, fallback_title: str, hint_region: str, timeout: int = 20
 ) -> tuple[tuple[str, str, str] | None, str]:
-    """Döndürür: ((cam_title, group_title, hls_url) veya None, durum_notu)"""
+    """Döndürür: ((cam_title, country_group, hls_url) veya None, durum_notu)"""
     with requests.Session() as session:
         resp = session.get(webcam_url, headers=HEADERS, timeout=timeout)
         if resp.status_code != 200:
@@ -253,28 +331,31 @@ def fetch_single_stream(
         page_soup = BeautifulSoup(resp.text, "html.parser")
         page_text = page_soup.get_text(" ", strip=True)
 
-        group_title = extract_country_name(
+        country_name = extract_country_name(
             title=cam_title,
             page_text=page_text,
             api_region=api_region,
             hint_region=hint_region,
         )
-        return (cam_title, group_title, hls_url), "ok"
+        return (cam_title, country_name, hls_url), "ok"
 
 
 def main() -> int:
     OUTPUT_FILE.parent.mkdir(parents=True, exist_ok=True)
 
     try:
-        webcams = get_webcam_entries()
+        webcams = get_all_webcams(MAX_PAGES)
     except Exception as exc:
-        print(f"[FATAL] Webcam listesi alınamadı: {exc}", file=sys.stderr)
+        print(f"[FATAL] Webcam sayfaları taranamadı: {exc}", file=sys.stderr)
         return 1
 
-    print(f"Toplam {len(webcams)} webcam bağlantısı bulundu.", file=sys.stderr)
+    print(
+        f"1-{MAX_PAGES}. sayfalardan toplam {len(webcams)} benzersiz webcam bulundu.",
+        file=sys.stderr,
+    )
 
     results: list[tuple[str, str, str]] = []
-    with ThreadPoolExecutor(max_workers=8) as executor:
+    with ThreadPoolExecutor(max_workers=10) as executor:
         future_map = {
             executor.submit(fetch_single_stream, url, title, region): (url, title)
             for url, title, region in webcams
@@ -284,25 +365,29 @@ def main() -> int:
             try:
                 item, reason = future.result()
                 if item:
-                    cam_title, group_title, hls_url = item
-                    results.append((cam_title, group_title, hls_url))
-                    print(f"[OK] [{group_title}] {cam_title}", file=sys.stderr)
+                    cam_title, country_name, hls_url = item
+                    results.append((cam_title, country_name, hls_url))
+                    print(f"[OK] [{country_name}] {cam_title}", file=sys.stderr)
                 else:
                     print(f"[SKIP: {reason}] {title}", file=sys.stderr)
             except Exception as exc:
                 print(f"[ERR] {title} ({url}): {exc}", file=sys.stderr)
 
+    # Ülke (group-title) ve kanal adına göre sırala
     results.sort(key=lambda x: (x[1].lower(), x[0].lower()))
 
     lines = ["#EXTM3U"]
-    for cam_title, group_title, hls_url in results:
+    for cam_title, country_name, hls_url in results:
         lines.append(
-            f'#EXTINF:-1 tvg-name="{cam_title}" group-title="{group_title}",{cam_title}'
+            f'#EXTINF:-1 tvg-name="{cam_title}" group-title="{country_name}",{cam_title}'
         )
         lines.append(hls_url)
 
     OUTPUT_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    print(f"Toplam {len(results)} canlı yayın {OUTPUT_FILE} dosyasına yazıldı.", file=sys.stderr)
+    print(
+        f"Toplam {len(results)} canlı yayın {OUTPUT_FILE} dosyasına yazıldı.",
+        file=sys.stderr,
+    )
 
     return 0 if results else 1
 
